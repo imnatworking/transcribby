@@ -1,7 +1,11 @@
+import datetime
+import json
 import os
 import subprocess
 import tempfile
+import threading
 import traceback
+import uuid
 
 from flask import Flask, request, jsonify, render_template_string
 
@@ -15,6 +19,50 @@ _model_name = os.environ.get("WHISPER_MODEL", "turbo")
 # and the pyannote.audio package is installed (see README).
 _diarization_pipeline = None
 _diarization_enabled = bool(os.environ.get("HF_TOKEN"))
+
+# --- Progress tracking (polled by the frontend via /progress) ---
+_progress_lock = threading.Lock()
+_progress = {"percent": 0, "stage": "Idle"}
+
+
+def set_progress(percent, stage):
+    with _progress_lock:
+        _progress["percent"] = min(100, max(0, int(percent)))
+        _progress["stage"] = stage
+
+
+def get_progress():
+    with _progress_lock:
+        return dict(_progress)
+
+
+# --- Transcription history, persisted to history.json next to this file ---
+HISTORY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "history.json")
+_history_lock = threading.Lock()
+MAX_HISTORY_ENTRIES = 50
+
+
+def load_history():
+    with _history_lock:
+        if not os.path.exists(HISTORY_PATH):
+            return []
+        try:
+            with open(HISTORY_PATH, "r") as f:
+                return json.load(f)
+        except Exception:
+            return []
+
+
+def save_history(history):
+    with _history_lock:
+        with open(HISTORY_PATH, "w") as f:
+            json.dump(history, f, indent=2)
+
+
+def add_history_entry(entry):
+    history = load_history()
+    history.insert(0, entry)
+    save_history(history[:MAX_HISTORY_ENTRIES])
 
 
 def get_model():
@@ -109,11 +157,107 @@ def build_transcript_with_speakers(segments, turns):
         speaker = speaker_for_segment(w["start"], w["end"], turns)
         label = speaker.replace("SPEAKER_", "Speaker ") if speaker else "Speaker 1"
         if speaker != last_speaker:
-            lines.append(f"\n{label}: {text}")
+            ts = format_timestamp(w["start"])
+            lines.append(f"\n[{ts}] {label}: {text}")
             last_speaker = speaker
         else:
             lines.append(text)
     return " ".join(lines).strip()
+
+
+def build_plain_transcript(segments):
+    """Plain (non-diarized) transcript: one timestamped line per Whisper segment."""
+    lines = []
+    for seg in segments:
+        text = seg["text"].strip()
+        if text:
+            lines.append(f"[{format_timestamp(seg['start'])}] {text}")
+    return "\n".join(lines).strip()
+
+
+def format_timestamp(seconds):
+    if seconds is None:
+        return "0:00"
+    seconds = max(0, int(round(seconds)))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def get_audio_duration_seconds(path):
+    """Uses ffprobe (bundled with ffmpeg) to get the exact media duration."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, check=True,
+        )
+        return float(out.stdout.strip())
+    except Exception:
+        return None
+
+
+def build_header(filename, duration_seconds):
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    length_str = format_timestamp(duration_seconds) if duration_seconds is not None else "unknown"
+    return (
+        f"File Name: {filename}\n"
+        f"Date + Time: {now_str}\n"
+        f"File Length: {length_str}\n"
+        f"{'-' * 40}\n\n"
+    )
+
+
+def _install_whisper_progress_hook():
+    """Best-effort: patches Whisper's internal tqdm bar so we can report
+    real transcription progress via set_progress(). If a future Whisper
+    version changes this internal detail, this silently does nothing —
+    transcription still works normally, just without fine-grained percent
+    during that window.
+    """
+    try:
+        import whisper.transcribe as whisper_transcribe_mod
+        from tqdm import tqdm as tqdm_cls
+
+        class _ProgressTqdm(tqdm_cls):
+            def update(self, n=1):
+                result = super().update(n)
+                try:
+                    if self.total:
+                        frac = min(1.0, self.n / self.total)
+                        set_progress(10 + frac * 55, "Transcribing audio...")
+                except Exception:
+                    pass
+                return result
+
+        original = whisper_transcribe_mod.tqdm
+        whisper_transcribe_mod.tqdm = _ProgressTqdm
+        return whisper_transcribe_mod, original
+    except Exception:
+        return None, None
+
+
+def _restore_whisper_progress_hook(mod, original):
+    if mod is not None and original is not None:
+        try:
+            mod.tqdm = original
+        except Exception:
+            pass
+
+
+def _diarization_progress_hook(step_name=None, step_artifact=None, file=None,
+                                total=None, completed=None, *args, **kwargs):
+    """Pyannote calls this during the pipeline with progress info for each
+    internal step (segmentation, embeddings, clustering...).
+    """
+    try:
+        frac = min(1.0, completed / total) if total else 0
+        label = step_name.replace("_", " ") if step_name else "speakers"
+        set_progress(70 + frac * 25, f"Identifying speakers ({label})...")
+    except Exception:
+        pass
 
 
 INDEX_HTML = """
@@ -143,7 +287,13 @@ INDEX_HTML = """
     justify-content: center;
     padding: 48px 20px;
   }
-  .wrap { width: 100%; max-width: 640px; }
+  .wrap { width: 100%; max-width: 960px; display: flex; gap: 24px; align-items: flex-start; }
+  .main-col { flex: 1 1 640px; min-width: 0; max-width: 640px; }
+  @media (max-width: 760px) {
+    .wrap { flex-direction: column; }
+    .main-col { max-width: 100%; }
+    .history-panel { width: 100% !important; max-height: 300px !important; }
+  }
   h1 {
     font-size: 1.5rem;
     margin: 0 0 4px 0;
@@ -210,9 +360,13 @@ INDEX_HTML = """
   .progress-fill {
     position: absolute;
     top: 0; left: 0; bottom: 0;
-    width: 40%;
+    width: 0%;
     border-radius: 6px;
     background: var(--accent);
+    transition: width 0.3s ease;
+  }
+  .progress-fill.indeterminate {
+    width: 40%;
     animation: slide 1.4s ease-in-out infinite;
   }
   @keyframes slide {
@@ -282,10 +436,62 @@ INDEX_HTML = """
     color: var(--accent);
     margin-top: 8px;
   }
+  button.action.small {
+    padding: 5px 10px;
+    font-size: 0.78rem;
+  }
+  .history-panel {
+    width: 260px;
+    flex-shrink: 0;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 20px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.03);
+    max-height: 80vh;
+    overflow-y: auto;
+  }
+  .history-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 12px;
+  }
+  .history-header h2 {
+    font-size: 1rem;
+    margin: 0;
+    font-weight: 650;
+  }
+  .history-empty {
+    color: var(--muted);
+    font-size: 0.85rem;
+    margin: 0;
+  }
+  .history-item {
+    padding: 10px 6px;
+    border-radius: 8px;
+    cursor: pointer;
+    border-bottom: 1px solid var(--border);
+  }
+  .history-item:last-child { border-bottom: none; }
+  .history-item:hover { background: var(--accent-soft); }
+  .history-item-name {
+    font-weight: 600;
+    font-size: 0.85rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .history-item-meta {
+    font-size: 0.75rem;
+    color: var(--muted);
+    margin-top: 2px;
+  }
 </style>
 </head>
 <body>
 <div class="wrap">
+  <div class="main-col">
   <h1>Transcribby</h1>
   <p class="subtitle">Drop an audio or video file below. Everything runs on your Mac — nothing leaves your machine.</p>
 
@@ -328,6 +534,17 @@ INDEX_HTML = """
       </div>
     </div>
   </div>
+  </div>
+
+  <div class="history-panel">
+    <div class="history-header">
+      <h2>History</h2>
+      <button class="action secondary small" id="clearHistoryBtn">Clear</button>
+    </div>
+    <div id="historyList">
+      <p class="history-empty">No transcripts yet.</p>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -343,10 +560,84 @@ const filenameEl = document.getElementById('filename');
 
 let diarizationEnabled = false;
 let currentFilename = 'transcript.txt';
+let progressTimer = null;
+let lastPercent = 0;
+let lastStage = 'Uploading...';
+
 fetch('/status').then(r => r.json()).then(d => {
   diarizationEnabled = d.diarization_enabled;
   document.getElementById('speakerCountRow').style.display = diarizationEnabled ? 'block' : 'none';
 });
+
+function startProgressPolling() {
+  const fill = document.querySelector('.progress-fill');
+  fill.classList.add('indeterminate');
+  fill.style.width = '';
+  progressTimer = setInterval(async () => {
+    try {
+      const r = await fetch('/progress');
+      const d = await r.json();
+      lastPercent = d.percent || 0;
+      lastStage = d.stage || lastStage;
+      if (lastPercent > 0) {
+        fill.classList.remove('indeterminate');
+        fill.style.width = Math.min(lastPercent, 100) + '%';
+      }
+    } catch (e) { /* server busy mid-request; ignore and retry next tick */ }
+  }, 600);
+}
+
+function stopProgressPolling() {
+  if (progressTimer) clearInterval(progressTimer);
+  progressTimer = null;
+  const fill = document.querySelector('.progress-fill');
+  fill.classList.add('indeterminate');
+  fill.style.width = '';
+}
+
+function escapeHtml(str) {
+  const div = document.createElement('div');
+  div.textContent = str;
+  return div.innerHTML;
+}
+
+async function loadHistory() {
+  try {
+    const r = await fetch('/history');
+    const items = await r.json();
+    const list = document.getElementById('historyList');
+    if (!items.length) {
+      list.innerHTML = '<p class="history-empty">No transcripts yet.</p>';
+      return;
+    }
+    list.innerHTML = '';
+    items.forEach(item => {
+      const row = document.createElement('div');
+      row.className = 'history-item';
+      row.innerHTML = `
+        <div class="history-item-name">${escapeHtml(item.filename)}</div>
+        <div class="history-item-meta">${escapeHtml(item.timestamp)} · ${escapeHtml(item.length)}</div>
+      `;
+      row.addEventListener('click', () => {
+        errorEl.style.display = 'none';
+        transcriptText.value = item.text;
+        currentFilename = item.filename.replace(/\.[^/.]+$/, '') + '.txt';
+        filenameEl.textContent = item.filename;
+        resultEl.classList.add('active');
+        document.getElementById('speakerBadge').style.display = item.diarized ? 'inline-block' : 'none';
+      });
+      list.appendChild(row);
+    });
+  } catch (e) { /* ignore */ }
+}
+
+document.getElementById('clearHistoryBtn').addEventListener('click', async () => {
+  if (!confirm('Clear all transcription history?')) return;
+  await fetch('/history/clear', { method: 'POST' });
+  loadHistory();
+});
+
+loadHistory();
 
 dropzone.addEventListener('click', () => fileInput.click());
 
@@ -401,14 +692,18 @@ async function handleFile(file) {
   const duration = await getAudioDuration(file);
   const durationLabel = duration ? `Audio length: ${formatSeconds(duration)}. ` : '';
 
+  lastPercent = 0;
+  lastStage = 'Uploading...';
+
   const startTime = Date.now();
   const timer = setInterval(() => {
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
-    statusText.textContent = diarizationEnabled
-      ? 'Transcribing and identifying speakers...'
-      : 'Transcribing...';
-    statusMeta.textContent = `${durationLabel}Elapsed: ${formatSeconds(elapsed)}. Longer files and speaker detection take more time.`;
+    statusText.textContent = lastStage;
+    const percentLabel = lastPercent > 0 ? `${lastPercent}% complete. ` : '';
+    statusMeta.textContent = `${durationLabel}Elapsed: ${formatSeconds(elapsed)}. ${percentLabel}`;
   }, 1000);
+
+  startProgressPolling();
 
   const formData = new FormData();
   formData.append('file', file);
@@ -421,6 +716,7 @@ async function handleFile(file) {
     const res = await fetch('/transcribe', { method: 'POST', body: formData });
     const data = await res.json();
     clearInterval(timer);
+    stopProgressPolling();
     statusEl.classList.remove('active');
     if (!res.ok) {
       errorEl.textContent = data.error || 'Something went wrong.';
@@ -431,8 +727,10 @@ async function handleFile(file) {
     currentFilename = data.filename || 'transcript.txt';
     resultEl.classList.add('active');
     document.getElementById('speakerBadge').style.display = data.diarized ? 'inline-block' : 'none';
+    loadHistory();
   } catch (err) {
     clearInterval(timer);
+    stopProgressPolling();
     statusEl.classList.remove('active');
     errorEl.textContent = 'Could not reach the local server. Is app.py still running in Terminal?';
     errorEl.style.display = 'block';
@@ -469,12 +767,16 @@ def index():
 
 @app.route("/transcribe", methods=["POST"])
 def transcribe():
+    set_progress(2, "Preparing file...")
+
     if "file" not in request.files:
+        set_progress(0, "Idle")
         return jsonify({"error": "No file uploaded."}), 400
 
     uploaded = request.files["file"]
-    base_name = os.path.splitext(uploaded.filename)[0] or "transcript"
-    suffix = os.path.splitext(uploaded.filename)[1] or ".mp3"
+    original_filename = uploaded.filename or "audio"
+    base_name = os.path.splitext(original_filename)[0] or "transcript"
+    suffix = os.path.splitext(original_filename)[1] or ".mp3"
     out_filename = f"{base_name}.txt"
 
     num_speakers = request.form.get("num_speakers", type=int)
@@ -488,18 +790,28 @@ def transcribe():
             uploaded.save(tmp.name)
             tmp_path = tmp.name
 
+        duration_seconds = get_audio_duration_seconds(tmp_path)
+
+        set_progress(10, "Transcribing audio...")
         model = get_model()
         # word_timestamps gives per-word start/end times, which lets us
         # assign speakers word-by-word instead of whole-sentence-by-sentence
         # (much more accurate when a speaker change happens mid-sentence).
-        result = model.transcribe(tmp_path, word_timestamps=True)
+        _hook_mod, _hook_orig = _install_whisper_progress_hook()
+        try:
+            result = model.transcribe(tmp_path, word_timestamps=True)
+        finally:
+            _restore_whisper_progress_hook(_hook_mod, _hook_orig)
+        set_progress(65, "Transcribing audio...")
 
+        diarized = False
         diarize_pipeline = get_diarization_pipeline()
         if diarize_pipeline is not None:
             # pyannote reads audio via soundfile/libsndfile, which can't
             # decode some containers (e.g. m4a/AAC) that Whisper handles
             # fine via its own internal ffmpeg call. Convert to a plain
             # 16kHz mono WAV first, which soundfile can always read.
+            set_progress(68, "Preparing for speaker detection...")
             wav_path = tmp_path + ".diarize.wav"
             subprocess.run(
                 ["ffmpeg", "-y", "-i", tmp_path, "-ar", "16000", "-ac", "1", wav_path],
@@ -512,19 +824,38 @@ def transcribe():
                 # Knowing the exact speaker count is the single biggest
                 # accuracy lever for pyannote's clustering step.
                 diarize_kwargs["num_speakers"] = num_speakers
-            diarization_output = diarize_pipeline(wav_path, **diarize_kwargs)
+            diarization_output = diarize_pipeline(
+                wav_path, hook=_diarization_progress_hook, **diarize_kwargs
+            )
             turns = extract_turns(diarization_output)
             print(f"Diarization detected {len(turns)} speaker turn(s).")
             if turns:
-                text = build_transcript_with_speakers(result["segments"], turns)
-                return jsonify({"text": text, "diarized": True, "filename": out_filename})
+                body = build_transcript_with_speakers(result["segments"], turns)
+                diarized = True
             else:
                 print("No speaker turns detected — falling back to plain transcript.")
-                return jsonify({"text": result["text"], "diarized": False, "filename": out_filename})
+                body = build_plain_transcript(result["segments"])
+        else:
+            body = build_plain_transcript(result["segments"])
 
-        return jsonify({"text": result["text"], "diarized": False, "filename": out_filename})
+        set_progress(97, "Finalizing...")
+        full_text = build_header(original_filename, duration_seconds) + body
+        length_str = format_timestamp(duration_seconds) if duration_seconds is not None else "unknown"
+
+        add_history_entry({
+            "id": uuid.uuid4().hex,
+            "filename": original_filename,
+            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "length": length_str,
+            "diarized": diarized,
+            "text": full_text,
+        })
+
+        set_progress(100, "Done")
+        return jsonify({"text": full_text, "diarized": diarized, "filename": out_filename})
     except Exception as e:
         traceback.print_exc()
+        set_progress(0, "Idle")
         return jsonify({"error": str(e)}), 500
     finally:
         if tmp_path and os.path.exists(tmp_path):
@@ -538,7 +869,23 @@ def status():
     return jsonify({"diarization_enabled": _diarization_enabled})
 
 
+@app.route("/progress")
+def progress():
+    return jsonify(get_progress())
+
+
+@app.route("/history")
+def history():
+    return jsonify(load_history())
+
+
+@app.route("/history/clear", methods=["POST"])
+def clear_history():
+    save_history([])
+    return jsonify({"ok": True})
+
+
 if __name__ == "__main__":
     print(f"\nStarting Transcribby at http://127.0.0.1:5005  (model: {_model_name})")
     print("Press Ctrl+C to stop.\n")
-    app.run(host="127.0.0.1", port=5005, debug=False)
+    app.run(host="127.0.0.1", port=5005, debug=False, threaded=True)
