@@ -1,0 +1,9 @@
+flask
+openai-whisper
+
+# Speaker diarization (optional, activated only when HF_TOKEN is set — see README):
+pyannote.audio==3.3.2
+torch==2.5.1
+torchaudio==2.5.1
+huggingface_hub==0.25.2
+matplotlib
